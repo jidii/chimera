@@ -23,7 +23,7 @@ use crate::{
     backend::{self, Backend, Exit},
     process::Process,
     sys::{
-        linux::signal::Signals,
+        linux::signal::{HostAltStack, Signals},
         mmap::{AddressSpace, copy_from_guest, copy_to_guest},
     },
 };
@@ -72,6 +72,9 @@ pub struct Thread {
     /// the kernel a pointer into the register file, its selector byte, and must
     /// withdraw it while the register file is still alive.
     backend: Box<dyn Backend>,
+    /// Host alternate signal stack for this thread, declared after `backend`
+    /// so the backend disarms its handlers before the stack is unmapped.
+    alt_stack: HostAltStack,
     pub state: Box<ThreadState>,
     /// The shared process state. Every thread of a guest process holds an `Arc`
     /// to the same `Process`, so they translate into and map within one address
@@ -124,6 +127,7 @@ impl Thread {
         let mut thread = Self {
             state: ThreadState::new(),
             backend: backend::create(process.backend, Arc::clone(&process)),
+            alt_stack: HostAltStack::new(),
             process,
             signals,
             running: false,
@@ -156,6 +160,7 @@ impl Thread {
         Self {
             state,
             backend: backend::create(process.backend, Arc::clone(&process)),
+            alt_stack: HostAltStack::new(),
             process,
             signals,
             running: false,
@@ -496,10 +501,10 @@ impl Thread {
 
         self.state.install_gs()?;
         self.state.capture_chimera_fs();
+        self.alt_stack.install()?;
+        self.backend.attach(&mut self.state)?;
         self.signals.mirror_host_mask();
         self.running = true;
-
-        self.backend.attach(&mut self.state)?;
 
         while self.running {
             self.deliver_pending_signals();

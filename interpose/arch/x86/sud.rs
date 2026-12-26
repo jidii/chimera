@@ -18,21 +18,12 @@
 //! live in an exempt address range. Chimera's handlers run with every signal
 //! blocked while guest code may be running, so one handler never mistakes
 //! another handler's context for the guest's.
-//!
-//! Every handler Chimera installs is `SA_ONSTACK`, and each attached thread
-//! has an alternate stack of Chimera's, so a signal that interrupts guest code
-//! never builds its frame on the guest's stack: the guest's stack pointer may
-//! sit just above a guard page or not point at a stack at all. The translator
-//! sets no alternate stack, so there the flag changes nothing.
 
 use std::{
     arch::{asm, global_asm},
     mem::{self, offset_of},
     ptr,
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, MutexGuard},
 };
 
 use crate::{
@@ -67,14 +58,6 @@ const FP_SW_BYTES: usize = 464;
 /// fetch. Raised by the SIGSEGV/SIGBUS handler.
 pub const EXIT_KIND_FETCH_FAULT: u64 = 3;
 
-/// Size of the alternate stack the SIGSYS handler runs on.
-const ALT_STACK_SIZE: usize = 64 * 1024;
-
-/// Set while any thread has syscall user dispatch armed. Chimera's other
-/// signal handlers then block every signal while they run (see the module
-/// comment).
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-
 /// The signals whose host slots the backend takes over while it is active.
 const HANDLED: [libc::c_int; 2] = [libc::SIGSYS, libc::SIGTRAP];
 
@@ -102,11 +85,6 @@ pub fn lock_for_fork() -> ForkLock {
     ForkLock {
         _installed: INSTALLED.lock().unwrap(),
     }
-}
-
-/// Whether this process runs guest code natively.
-pub fn active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Byte offset of `ThreadState::regs[idx]`.
@@ -154,65 +132,18 @@ unsafe extern "C" {
 
 /// A [`Backend`] that runs guest code natively under syscall user dispatch.
 pub struct SyscallUserDispatch {
-    /// The SIGSYS handler's alternate stack, mapped on first attach.
-    alt_stack: *mut libc::c_void,
-    /// The alternate stack the host thread had before the first attach,
-    /// restored when the backend is dropped.
-    prev_alt_stack: libc::stack_t,
     /// The host thread dispatch is armed on, or 0.
     armed_tid: libc::pid_t,
 }
 
-// The raw pointers name memory this backend owns.
-unsafe impl Send for SyscallUserDispatch {}
-
 impl SyscallUserDispatch {
     pub fn new() -> Self {
-        Self {
-            alt_stack: ptr::null_mut(),
-            prev_alt_stack: unsafe { mem::zeroed() },
-            armed_tid: 0,
-        }
-    }
-
-    /// Put back the host thread's previous alternate stack and unmap ours.
-    fn release_alt_stack(&mut self) {
-        unsafe {
-            libc::sigaltstack(&self.prev_alt_stack, ptr::null_mut());
-            libc::munmap(self.alt_stack, ALT_STACK_SIZE);
-        }
-        self.alt_stack = ptr::null_mut();
+        Self { armed_tid: 0 }
     }
 }
 
 impl Backend for SyscallUserDispatch {
     fn attach(&mut self, state: &mut ThreadState) -> Result<(), Error> {
-        if self.alt_stack.is_null() {
-            let stack = unsafe {
-                libc::mmap(
-                    ptr::null_mut(),
-                    ALT_STACK_SIZE,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if stack == libc::MAP_FAILED {
-                return Err(Error::last_os_error("mmap(sigaltstack)"));
-            }
-            let ss = libc::stack_t {
-                ss_sp: stack,
-                ss_flags: 0,
-                ss_size: ALT_STACK_SIZE,
-            };
-            if unsafe { libc::sigaltstack(&ss, &mut self.prev_alt_stack) } != 0 {
-                let err = Error::last_os_error("sigaltstack");
-                unsafe { libc::munmap(stack, ALT_STACK_SIZE) };
-                return Err(err);
-            }
-            self.alt_stack = stack;
-        }
         state.sud_selector = SELECTOR_ALLOW;
         let ret = unsafe {
             libc::prctl(
@@ -224,11 +155,7 @@ impl Backend for SyscallUserDispatch {
             )
         };
         if ret != 0 {
-            let err = Error::last_os_error("prctl(PR_SET_SYSCALL_USER_DISPATCH)");
-            if self.armed_tid == 0 {
-                self.release_alt_stack();
-            }
-            return Err(err);
+            return Err(Error::last_os_error("prctl(PR_SET_SYSCALL_USER_DISPATCH)"));
         }
         // The selector is still `ALLOW`, so no SIGSYS can arrive before the
         // handlers are in place.
@@ -262,8 +189,8 @@ impl Drop for SyscallUserDispatch {
         if self.armed_tid == 0 {
             return;
         }
-        // Dispatch and the alternate stack belong to the host thread that
-        // attached; on any other thread there is nothing to disarm.
+        // Dispatch belongs to the host thread that attached; on any other
+        // thread there is nothing to disarm.
         if self.armed_tid == unsafe { libc::gettid() } {
             unsafe {
                 libc::prctl(
@@ -274,7 +201,6 @@ impl Drop for SyscallUserDispatch {
                     0 as libc::c_ulong,
                 );
             }
-            self.release_alt_stack();
         }
         uninstall_handlers();
     }
@@ -301,7 +227,6 @@ fn install_handlers() {
         return;
     }
     let mut saved: [libc::sigaction; HANDLED.len()] = unsafe { mem::zeroed() };
-    ACTIVE.store(true, Ordering::Relaxed);
     signal::reserve_host_signal(libc::SIGSYS);
     signal::reserve_host_signal(thread::reserved_signal());
     thread::reinstall_interrupt_handler();
@@ -340,7 +265,6 @@ fn uninstall_handlers() {
         signal::release_host_signal(signo);
     }
     signal::release_host_signal(thread::reserved_signal());
-    ACTIVE.store(false, Ordering::Relaxed);
     *installed = None;
 }
 

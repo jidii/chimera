@@ -85,8 +85,10 @@ pub fn execv(
     // code runs, so a self-modifying-code write trap can reach the address
     // space.
     super::fault::set_process(&process);
-    let mut thread = Thread::new(process, rip, rsp)?;
+    // Save before creating `thread` so the host signal mask is restored only
+    // after `thread` drops and disarms its backend and alternate stack.
     let _host_mask = HostMaskGuard::save();
+    let mut thread = Thread::new(process, rip, rsp)?;
     record_regions(
         &mut thread.addr_space(),
         &main,

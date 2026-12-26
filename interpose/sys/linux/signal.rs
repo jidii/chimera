@@ -40,7 +40,7 @@ use std::{
 };
 
 use crate::{
-    SyscallResult,
+    Error, SyscallResult,
     arch::{
         dispatch::{EXIT_KIND_BLOCK, ThreadState},
         x86::sud,
@@ -561,6 +561,112 @@ impl Drop for HostMaskGuard {
     }
 }
 
+/// Minimum usable size of Chimera's per-thread host alternate signal stack.
+const MIN_ALT_STACK_SIZE: usize = 64 * 1024;
+
+/// Minimum headroom above the kernel's `AT_MINSIGSTKSZ` signal-frame floor so
+/// host handlers (`chimera_fault`, `chimera_sigcatch`) never crowd the stack
+/// on CPUs with large extended XSAVE states (AVX-512, AMX).
+const ALT_STACK_HEADROOM: usize = 32 * 1024;
+
+/// Per-thread host alternate signal stack, shared across every Linux backend.
+///
+/// Both backends execute guest code directly on the guest's hardware `rsp`
+/// while virtualizing guest `sigaltstack(2)`. Without a host alternate stack
+/// and `SA_ONSTACK`, the kernel builds its `rt_sigframe` (over 3 KiB on
+/// AVX-512 hosts) directly on the guest's `rsp` — overflowing small guardless
+/// stacks such as Go's 2 KiB goroutine stacks or double-faulting at a guard
+/// page.
+///
+/// Owned by [`super::thread::Thread`] and intentionally `!Send` (via `base`),
+/// binding installation and teardown to a single host thread. Installs lazily
+/// once per thread so `execve` re-entry reuses the same mapping. Across `fork`,
+/// the kernel copies both the mapping and the `sigaltstack` registration into
+/// the child's surviving thread, so `Drop` restores the caller's previous
+/// alternate stack and unmaps the region automatically.
+pub struct HostAltStack {
+    /// Base of the `mmap` region (the `PROT_NONE` guard page), or null until
+    /// installed.
+    base: *mut libc::c_void,
+    /// Total length of the `mmap` region (`guard + usable`).
+    total_size: usize,
+    /// The host thread's alternate stack prior to installation, restored on drop.
+    prev: libc::stack_t,
+}
+
+impl HostAltStack {
+    pub fn new() -> Self {
+        Self {
+            base: ptr::null_mut(),
+            total_size: 0,
+            prev: unsafe { mem::zeroed() },
+        }
+    }
+
+    /// Ensure this host thread has Chimera's alternate signal stack installed.
+    /// Idempotent across `execve` re-entry on the same thread.
+    pub fn install(&mut self) -> Result<(), Error> {
+        if !self.base.is_null() {
+            return Ok(());
+        }
+        let oom = || {
+            Error::io(
+                "sigaltstack",
+                std::io::Error::from_raw_os_error(libc::ENOMEM),
+            )
+        };
+        let page = host_page_size();
+        let min_sig = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize;
+        let required =
+            MIN_ALT_STACK_SIZE.max(min_sig.checked_add(ALT_STACK_HEADROOM).ok_or_else(oom)?);
+        let usable = required.checked_next_multiple_of(page).ok_or_else(oom)?;
+        let total = usable.checked_add(page).ok_or_else(oom)?;
+
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(Error::last_os_error("mmap(sigaltstack)"));
+        }
+        if unsafe { libc::mprotect(base, page, libc::PROT_NONE) } != 0 {
+            let err = Error::last_os_error("mprotect(sigaltstack guard)");
+            unsafe { libc::munmap(base, total) };
+            return Err(err);
+        }
+        let ss = libc::stack_t {
+            ss_sp: unsafe { base.byte_add(page) },
+            ss_flags: 0,
+            ss_size: usable,
+        };
+        if unsafe { libc::sigaltstack(&ss, &mut self.prev) } != 0 {
+            let err = Error::last_os_error("sigaltstack");
+            unsafe { libc::munmap(base, total) };
+            return Err(err);
+        }
+        self.base = base;
+        self.total_size = total;
+        Ok(())
+    }
+}
+
+impl Drop for HostAltStack {
+    fn drop(&mut self) {
+        if self.base.is_null() {
+            return;
+        }
+        if unsafe { libc::sigaltstack(&self.prev, ptr::null_mut()) } == 0 {
+            unsafe { libc::munmap(self.base, self.total_size) };
+        }
+    }
+}
+
 /// Snapshot the host kernel's pending set for this thread as a sigset bitmask.
 /// With the guest's blocked mask mirrored onto the host, a signal that arrives
 /// while blocked is held pending by the kernel and never reaches the catcher,
@@ -708,22 +814,27 @@ fn install_host(signo: usize, handler: u64) {
     {
         return;
     }
-    let (host, flags) = match handler {
-        SIG_DFL => (libc::SIG_DFL, 0),
-        SIG_IGN => (libc::SIG_IGN, 0),
-        // SA_SIGINFO so the kernel hands the catcher the real siginfo_t. Still no
-        // SA_RESTART: a forwarded blocking syscall must return EINTR so the
-        // dispatch loop regains control and can deliver.
-        _ => (chimera_sigcatch as *const () as usize, libc::SA_SIGINFO),
-    };
     unsafe {
         let mut sa: libc::sigaction = mem::zeroed();
-        sa.sa_sigaction = host;
-        sa.sa_flags = flags;
-        libc::sigemptyset(&mut sa.sa_mask);
-        if sud::active() {
-            sa.sa_flags |= libc::SA_ONSTACK;
-            libc::sigfillset(&mut sa.sa_mask);
+        match handler {
+            SIG_DFL => {
+                sa.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut sa.sa_mask);
+            }
+            SIG_IGN => {
+                sa.sa_sigaction = libc::SIG_IGN;
+                libc::sigemptyset(&mut sa.sa_mask);
+            }
+            // SA_SIGINFO carries the real siginfo_t; SA_ONSTACK keeps the host
+            // signal frame off the guest's rsp; a full sa_mask blocks nested
+            // host signals while the catcher (and `sud::preempt`) runs. Still
+            // no SA_RESTART: a forwarded blocking syscall must return EINTR so
+            // the dispatch loop regains control and can deliver.
+            _ => {
+                sa.sa_sigaction = chimera_sigcatch as *const () as usize;
+                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                libc::sigfillset(&mut sa.sa_mask);
+            }
         }
         libc::sigaction(signo as i32, &sa, ptr::null_mut());
     }
@@ -1356,5 +1467,145 @@ mod tests {
         assert_eq!(current_host_mask(), guest);
         signals.set_blocked(0);
         assert_eq!(current_host_mask(), 0);
+    }
+
+    fn current_alt_stack() -> libc::stack_t {
+        unsafe {
+            let mut ss: libc::stack_t = mem::zeroed();
+            assert_eq!(libc::sigaltstack(ptr::null(), &mut ss), 0);
+            ss
+        }
+    }
+
+    struct AltStackRestoreGuard(libc::stack_t);
+
+    impl AltStackRestoreGuard {
+        fn save() -> Self {
+            Self(current_alt_stack())
+        }
+    }
+
+    impl Drop for AltStackRestoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::sigaltstack(&self.0, ptr::null_mut());
+            }
+        }
+    }
+
+    #[test]
+    fn host_alt_stack_installs_and_restores_previous() {
+        let mut caller_buf = vec![0u8; MIN_ALT_STACK_SIZE];
+        let _restore = AltStackRestoreGuard::save();
+        let caller = libc::stack_t {
+            ss_sp: caller_buf.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: caller_buf.len(),
+        };
+        assert_eq!(unsafe { libc::sigaltstack(&caller, ptr::null_mut()) }, 0);
+
+        {
+            let mut alt = HostAltStack::new();
+            alt.install().expect("install");
+            let now = current_alt_stack();
+            let page = host_page_size();
+            assert_eq!(now.ss_flags, 0);
+            assert!(now.ss_size >= MIN_ALT_STACK_SIZE);
+            assert_eq!(now.ss_size % page, 0);
+            assert!(
+                now.ss_size
+                    >= unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize
+                        + ALT_STACK_HEADROOM
+            );
+            assert_eq!(now.ss_sp, unsafe { alt.base.byte_add(page) });
+            assert_eq!(alt.total_size, now.ss_size + page);
+
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let guard_res = unsafe { libc::write(fds[1], alt.base, 1) };
+            let guard_err = std::io::Error::last_os_error().raw_os_error();
+            let usable_res = unsafe { libc::write(fds[1], alt.base.byte_add(page), 1) };
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            assert_eq!(guard_res, -1);
+            assert_eq!(guard_err, Some(libc::EFAULT));
+            assert_eq!(usable_res, 1);
+        }
+
+        let restored = current_alt_stack();
+        assert_eq!(restored.ss_sp, caller.ss_sp);
+        assert_eq!(restored.ss_size, caller.ss_size);
+        assert_eq!(restored.ss_flags, 0);
+    }
+
+    #[test]
+    fn host_alt_stack_restores_ss_disable() {
+        let _restore = AltStackRestoreGuard::save();
+        let disabled = libc::stack_t {
+            ss_sp: ptr::null_mut(),
+            ss_flags: libc::SS_DISABLE,
+            ss_size: 0,
+        };
+        assert_eq!(unsafe { libc::sigaltstack(&disabled, ptr::null_mut()) }, 0);
+
+        {
+            let mut alt = HostAltStack::new();
+            alt.install().expect("install");
+            let now = current_alt_stack();
+            assert_eq!(now.ss_flags, 0);
+            assert!(now.ss_size >= MIN_ALT_STACK_SIZE);
+        }
+
+        let restored = current_alt_stack();
+        assert_ne!(restored.ss_flags & libc::SS_DISABLE, 0);
+    }
+
+    #[test]
+    fn host_alt_stack_install_is_idempotent() {
+        let mut caller_buf = vec![0u8; MIN_ALT_STACK_SIZE];
+        let _restore = AltStackRestoreGuard::save();
+        let caller = libc::stack_t {
+            ss_sp: caller_buf.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: caller_buf.len(),
+        };
+        assert_eq!(unsafe { libc::sigaltstack(&caller, ptr::null_mut()) }, 0);
+
+        {
+            let mut alt = HostAltStack::new();
+            alt.install().expect("first install");
+            let first = current_alt_stack();
+            alt.install().expect("second install");
+            let second = current_alt_stack();
+            assert_eq!(first.ss_sp, second.ss_sp);
+            assert_eq!(first.ss_size, second.ss_size);
+            assert_eq!(first.ss_flags, second.ss_flags);
+        }
+
+        let restored = current_alt_stack();
+        assert_eq!(restored.ss_sp, caller.ss_sp);
+        assert_eq!(restored.ss_size, caller.ss_size);
+        assert_eq!(restored.ss_flags, 0);
+    }
+
+    #[test]
+    fn host_alt_stack_uninstalled_drop_is_noop() {
+        let mut caller_buf = vec![0u8; MIN_ALT_STACK_SIZE];
+        let _restore = AltStackRestoreGuard::save();
+        let caller = libc::stack_t {
+            ss_sp: caller_buf.as_mut_ptr().cast(),
+            ss_flags: 0,
+            ss_size: caller_buf.len(),
+        };
+        assert_eq!(unsafe { libc::sigaltstack(&caller, ptr::null_mut()) }, 0);
+
+        drop(HostAltStack::new());
+
+        let now = current_alt_stack();
+        assert_eq!(now.ss_sp, caller.ss_sp);
+        assert_eq!(now.ss_size, caller.ss_size);
+        assert_eq!(now.ss_flags, caller.ss_flags);
     }
 }

@@ -39,3 +39,8 @@ harness = false
 name = "sud-host-handlers"
 path = "tests/sud-host-handlers.rs"
 harness = false
+
+[[test]]
+name = "translator-altstack-restore"
+path = "tests/translator-altstack-restore.rs"
+harness = false
